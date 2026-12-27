@@ -1,0 +1,9 @@
+[package]
+name = "amazon-sqs"
+version = "1.0.0"
+description = "Amazon SQS: queues, sending, receiving, batches, FIFO, workers; also for servers that speak its protocol"
+license = "GPL-2.0"
+keywords = ["amazon", "aws", "sqs", "queue", "messaging"]
+owners = ["mjflick"]
+
+[dependencies]

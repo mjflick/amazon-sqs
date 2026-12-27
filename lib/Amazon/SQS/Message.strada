@@ -1,0 +1,115 @@
+/*
+ This file is part of amazon-sqs, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Amazon::SQS::Message - a message from Amazon SQS
+
+=head1 SYNOPSIS
+
+    use Amazon::SQS;
+    use IO::Socket::SSL;
+
+    my $q = Amazon::SQS->new(access_key => "AKID", secret_key => "secret")->queue("jobs");
+    foreach my $m ($q->receive()) {
+        say($m->id() . " " . $m->body());
+        if ($m->receive_count() > 3) { $m->delete(); }
+        else { $m->visibility(600); }        # leave it alone for 10 minutes
+    }
+
+=head1 METHODS
+
+=over 4
+
+=item body()
+
+The text.
+
+=item attribute(NAME), attributes()
+
+What the sender attached: a text, a number, or bytes; undef if there is none. All of them as a hash reference.
+
+=item id(), receipt()
+
+=item receive_count(), sent()
+
+How often it was given out, and when it was sent, in seconds since 1970.
+
+=item system(NAME)
+
+Another attribute from Amazon, such as C<MessageGroupId>, C<SequenceNumber> or C<SenderId>, or undef.
+
+=item delete()
+
+=item deleted()
+
+1 after delete().
+
+=item visibility(SECONDS)
+
+From now on nobody gets it for so many seconds, 0 to 43200. 0: at once.
+
+=back
+
+A message whose checksum is wrong is thrown when it is received.
+
+=head1 SEE ALSO
+
+L<Amazon::SQS>, L<Amazon::SQS::Queue>
+
+=cut
+
+package Amazon::SQS::Message;
+
+use Amazon::SQS;
+use Amazon::SQS::Queue;
+use Digest::MD5;
+use MIME::Base64;
+
+func new(str $class, scalar $queue, scalar $raw) scalar {
+    my str $body = "" . ($raw->{"Body"} // "");
+    if (defined($raw->{"MD5OfBody"}) && lc($raw->{"MD5OfBody"}) ne Digest::MD5::md5_hex(core::pack("a*", $body))) { Amazon::SQS::fail("the checksum of a message is wrong, it arrived damaged"); }
+    my $a = $raw->{"MessageAttributes"} // {};
+    if (defined($raw->{"MD5OfMessageAttributes"}) && scalar(keys(%{$a})) && lc($raw->{"MD5OfMessageAttributes"}) ne Amazon::SQS::Queue::attributes_md5($a)) { Amazon::SQS::fail("the checksum of the attributes of a message is wrong, they arrived damaged"); }
+    my hash %v = ();
+    foreach my str $k (keys(%{$a})) {
+        my str $t = $a->{$k}->{"DataType"};
+        if ($t =~ /^Binary/) { $v{$k} = MIME::Base64::decode_base64($a->{$k}->{"BinaryValue"} // ""); }
+        else { $v{$k} = $a->{$k}->{"StringValue"}; }
+    }
+    my hash %s = ("queue" => $queue, "body" => $body, "attributes" => \%v, "raw" => $raw, "deleted" => 0);
+    return bless(\%s, $class);
+}
+
+func body(scalar $self) str { return $self->{"body"}; }
+func id(scalar $self) str { return $self->{"raw"}->{"MessageId"} // ""; }
+func receipt(scalar $self) str { return $self->{"raw"}->{"ReceiptHandle"} // ""; }
+func attribute(scalar $self, str $name) scalar { return $self->{"attributes"}->{$name}; }
+func attributes(scalar $self) scalar { return $self->{"attributes"}; }
+func system(scalar $self, str $name) scalar { return ($self->{"raw"}->{"Attributes"} // {})->{$name}; }
+func receive_count(scalar $self) int { return int($self->system("ApproximateReceiveCount") // 0); }
+func sent(scalar $self) num { return ($self->system("SentTimestamp") // 0) / 1000; }
+func deleted(scalar $self) int { return $self->{"deleted"}; }
+
+func delete(scalar $self) void {
+    $self->{"queue"}->{"sqs"}->call("DeleteMessage", { QueueUrl => $self->{"queue"}->url(), ReceiptHandle => $self->receipt() });
+    $self->{"deleted"} = 1;
+}
+
+func visibility(scalar $self, scalar $seconds) void {
+    $self->{"queue"}->{"sqs"}->call("ChangeMessageVisibility", { QueueUrl => $self->{"queue"}->url(), ReceiptHandle => $self->receipt(), VisibilityTimeout => Amazon::SQS::whole($seconds, "visibility", 0, 43200) });
+}

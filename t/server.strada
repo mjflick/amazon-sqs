@@ -1,0 +1,96 @@
+/*
+ This file is part of amazon-sqs, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+# Against a server that speaks SQS, such as ElasticMQ: AMAZON_SQS_TEST_ENDPOINT=http://localhost:9324. Queues that begin with
+# "strada-test-" are made and deleted. Without it there is nothing to do
+use Amazon::SQS;
+use Test;
+
+func main() int {
+    my $end = core::getenv("AMAZON_SQS_TEST_ENDPOINT");
+    if (!defined($end) || $end eq "") { return Test::skip_all("AMAZON_SQS_TEST_ENDPOINT is not set"); }
+    my str $p = "strada-test-" . core::getpid() . "-";
+    my array @made = ();
+    try {
+        my $sqs = Amazon::SQS->new(access_key => "AKID", secret_key => "secret", endpoint => $end, session_token => "token/+=");
+        my $q = $sqs->create_queue($p . "a", VisibilityTimeout => 5);
+        push(@made, $q);
+        Test::is($q->name(), $p . "a");
+        Test::is($q->attributes("VisibilityTimeout")->{"VisibilityTimeout"}, 5);
+        Test::is($sqs->queue($p . "a")->url(), $q->url());
+        Test::is(join(",", map { $_->name(); } $sqs->queues($p)), $p . "a");
+        Test::throws(func () { $sqs->queue($p . "none"); }, "^Amazon::SQS: GetQueueUrl: .*NonExistentQueue|QueueDoesNotExist");
+        my str $text = "caf\x{E9} \x{4E2D} <&\"'\\> \t\n end";
+        my str $id = $q->send($text, attributes => { "text" => $text, "n" => 5, "f" => -1.5, "bin" => Amazon::SQS::binary(core::byte(0) . core::byte(255)), "digits" => "007" });
+        my array @m = $q->receive();
+        Test::is(scalar(@m), 1);
+        my $m = $m[0];
+        Test::is($m->id(), $id);
+        Test::is($m->body(), $text, "characters");
+        Test::is(join("|", $m->attribute("text"), $m->attribute("n"), $m->attribute("f"), $m->attribute("digits")), $text . "|5|-1.5|007");
+        Test::is(core::ord_byte($m->attribute("bin")) . core::byte_length($m->attribute("bin")), "02");
+        Test::ok(!defined($m->attribute("x")));
+        Test::is($m->receive_count(), 1);
+        Test::is(scalar(my @none = $q->receive()), 0, "nobody else gets it");
+        $m->visibility(0);
+        @m = $q->receive(wait => 2);
+        Test::is($m[0]->receive_count(), 2, "again");
+        $m[0]->delete();
+        Test::is($m[0]->deleted(), 1);
+        my int $t = core::mono_ms();
+        Test::is(scalar(@none = $q->receive(wait => 1)), 0);
+        Test::ok(core::mono_ms() - $t >= 900, "waits");
+
+        my array @r = $q->send_batch((map { "b" . $_; } (1 .. 23)), { body => "last", attributes => { "k" => "v" } });
+        Test::is(scalar(grep { defined($_->{"id"}) && !defined($_->{"error"}); } @r), 24, "a batch of 24");
+        Test::is($r[23]->{"body"}, "last");
+        my hash %seen = ();
+        while (scalar(@m = $q->receive(max => 10))) { foreach my $x (@m) { $seen{$x->body()} = $x->attribute("k") // ""; } $q->delete_batch(@m); }
+        Test::is(scalar(keys(%seen)) . $seen{"last"}, "24v");
+        my str $big = "x" x 100000;
+        @r = $q->send_batch($big, $big, $big . "y");
+        Test::is(scalar(grep { defined($_->{"id"}); } @r), 3, "more than one request can take");
+
+        my str $log = "";
+        my int $n = 0;
+        $q->work(func ($x) { $n++; if ($n == 2) { throw "not now"; } }, idle => 1, wait => 1, on_error => func ($e, $x) { $log .= $e; $x->visibility(0); });
+        Test::is($n . $log, "4not now", "work: one comes twice");
+        Test::is($q->attributes()->{"ApproximateNumberOfMessages"}, 0);
+        $q->send("stop");
+        $q->work(func ($x) { $q->stop(); });
+        $q->send("bad");
+        Test::throws(func () { $q->work(func ($x) { throw "broken: " . $x->body(); }); }, "broken: bad");
+        $q->purge();
+        $q->set_attributes(VisibilityTimeout => 9);
+        Test::is($q->attributes()->{"VisibilityTimeout"}, 9);
+
+        my $f = $sqs->create_queue($p . "o.fifo", FifoQueue => "true");
+        push(@made, $f);
+        foreach my int $i (1 .. 3) { $f->send("m" . $i, group => "g", id => "i" . $i); }
+        $f->send("m3 again", group => "g", id => "i3");
+        @m = $f->receive(max => 10);
+        Test::is(join(",", map { $_->body(); } @m), "m1,m2,m3", "in order, and only once");
+        Test::is($m[0]->system("MessageGroupId"), "g");
+        Test::is(ref($sqs->call("ListQueueTags", { QueueUrl => $q->url() })), "HASH");
+        Test::throws(func () { $sqs->call("NoSuchThing"); }, "^Amazon::SQS: NoSuchThing: ");
+        my $gone = $sqs->create_queue($p . "gone");
+        $gone->delete();
+        Test::throws(func () { $gone->send("x"); }, "NonExistentQueue|QueueDoesNotExist");
+    } catch ($e) { Test::fail("stopped by: " . $e); }
+    foreach my $q (@made) { $q->delete(); }
+    return Test::done_testing();
+}

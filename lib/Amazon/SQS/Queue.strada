@@ -1,0 +1,278 @@
+/*
+ This file is part of amazon-sqs, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Amazon::SQS::Queue - one queue of Amazon SQS
+
+=head1 SYNOPSIS
+
+    use Amazon::SQS;
+    use IO::Socket::SSL;
+
+    my $sqs = Amazon::SQS->new(access_key => "AKID", secret_key => "secret");
+    my $q = $sqs->queue("jobs");
+
+    # many at once
+    foreach my $r ($q->send_batch("one", "two", { body => "three", delay => 60 })) {
+        if (defined($r->{"error"})) { say($r->{"body"} . " was not sent: " . $r->{"error"}); }
+    }
+
+    # a worker
+    $q->work(func ($m) {
+        say($m->body());
+        if ($m->body() eq "three") { $q->stop(); }
+    });
+
+=head1 METHODS
+
+=over 4
+
+=item send(BODY, %o)
+
+Sends a text and gives the message id. SQS takes text only: characters, or bytes that are UTF-8, and no control characters except tab and line ends. Other bytes
+are thrown; encode them (L<MIME::Base64>). Options:
+
+    delay        seconds until it can be received, 0 to 900
+    attributes   a hash reference: a text, a number or Amazon::SQS::binary(..) for each name, at most 10
+    group        for FIFO queues: messages of one group come in their order
+    id           for FIFO queues: the same id within 5 minutes is sent only once
+
+The checksum that SQS sends back is compared.
+
+=item send_batch(MESSAGES)
+
+Each a text or a hash reference with C<body> and the options of send(). Goes out in as few requests as possible. The result is a list with a hash reference for each,
+in the same order: C<body>, and C<id> if it was sent, or C<error> if not. Look at them: a batch can work in part, and that is not thrown.
+
+=item receive(%o)
+
+A list of messages, maybe empty. C<max>: at most so many, 1 to 10 (1). C<wait>: seconds to wait for the first, 0 to 20 (that of the queue). C<visibility>: seconds in
+which nobody else gets them, 0 to 43200 (that of the queue).
+
+=item delete_batch(MESSAGES)
+
+Deletes many at once. Throws if one could not be deleted.
+
+=item work(CODE, %o)
+
+Receives without end and calls CODE with each message. When CODE returns, the message is deleted. When it throws, the message stays and will come again, and the exception goes to
+C<on_error> (a function that gets it and the message), or without that out of work(). C<max> (10), C<wait> (20), C<visibility> as in receive(); C<idle>: return
+after so many seconds without a message. Take a visibility that is longer than the work on C<max> messages.
+
+=item stop()
+
+Lets work() end after the current message; the others of its batch come again.
+
+=item attributes(NAMES)
+
+Of the queue, as a hash reference; all if no names are given. C<ApproximateNumberOfMessages> is one.
+
+=item set_attributes(%attributes)
+
+=item purge(), delete()
+
+Deletes all messages; deletes the queue.
+
+=item url(), name()
+
+=back
+
+=head1 SEE ALSO
+
+L<Amazon::SQS>, L<Amazon::SQS::Message>
+
+=cut
+
+package Amazon::SQS::Queue;
+
+use Amazon::SQS;
+use Amazon::SQS::Message;
+use Digest::MD5;
+use MIME::Base64;
+
+func new(str $class, scalar $sqs, scalar $url) scalar {
+    if (!defined($url) || $url eq "") { Amazon::SQS::fail("the server gave no URL of the queue"); }
+    my hash %s = ("sqs" => $sqs, "url" => "" . $url, "stop" => 0);
+    return bless(\%s, $class);
+}
+
+func url(scalar $self) str { return $self->{"url"}; }
+
+func name(scalar $self) str {
+    my str $n = $self->{"url"};
+    $n =~ s{^.*/}{};
+    return $n;
+}
+
+private func ask(scalar $self, str $action, hash %q) scalar { return $self->{"sqs"}->call($action, { QueueUrl => $self->{"url"}, %q }); }
+
+# characters for JSON, or an error
+private func text_for(scalar $v, str $what) str {
+    if (!defined($v) || ref($v) ne "") { Amazon::SQS::fail($what . " must be a text"); }
+    my str $t = "" . $v;
+    if (length($t) == core::byte_length($t) && $t =~ /[^\x00-\x7F]/ && !utf8::decode($t)) { Amazon::SQS::fail($what . " is not UTF-8: SQS takes only text, encode other bytes with MIME::Base64"); }
+    if ($t =~ /[\x00-\x08\x0B\x0C\x0E-\x1F]/ || $t =~ /[\x{FFFE}\x{FFFF}]/) { Amazon::SQS::fail($what . " has characters that SQS does not take: encode it with MIME::Base64"); }
+    return $t;
+}
+
+private func attributes_for(scalar $a) scalar {
+    if (ref($a) ne "HASH") { Amazon::SQS::fail("attributes must be a reference to a hash"); }
+    if (scalar(keys(%{$a})) > 10) { Amazon::SQS::fail("a message has at most 10 attributes"); }
+    my hash %r = ();
+    foreach my str $k (keys(%{$a})) {
+        if ($k !~ /^[A-Za-z0-9_.-]{1,256}$/) { Amazon::SQS::fail("'" . $k . "' is no name for an attribute"); }
+        my $v = $a->{$k};
+        if (ref($v) eq "Amazon::SQS::Binary") { $r{$k} = { DataType => "Binary", BinaryValue => MIME::Base64::encode_base64($v->{"b"}, "") }; }
+        else {
+            my str $t = defined($v) ? typeof($v) : "";
+            $r{$k} = { DataType => $t eq "int" || $t eq "num" ? "Number" : "String", StringValue => text_for($v, "the attribute " . $k) };
+        }
+        if (("" . ($r{$k}->{"StringValue"} // $r{$k}->{"BinaryValue"})) eq "") { Amazon::SQS::fail("the attribute " . $k . " is empty, SQS does not take that"); }
+    }
+    return \%r;
+}
+
+private func sized(str $s) str {
+    my str $b = core::pack("a*", $s);
+    return core::pack("N", core::byte_length($b)) . $b;
+}
+
+# as SQS does it: name, type, kind and value of each, in the order of the names
+func attributes_md5(scalar $a) str {
+    my str $b = "";
+    foreach my str $k (sort(keys(%{$a}))) {
+        my $v = $a->{$k};
+        $b .= sized($k) . sized($v->{"DataType"});
+        $b .= defined($v->{"BinaryValue"}) ? core::byte(2) . sized(MIME::Base64::decode_base64($v->{"BinaryValue"})) : core::byte(1) . sized($v->{"StringValue"});
+    }
+    return Digest::MD5::md5_hex($b);
+}
+
+private func entry(scalar $m, str $what) scalar {
+    my $o = ref($m) eq "HASH" ? $m : { body => $m };
+    Amazon::SQS::check_options($what, $o, "body", "delay", "attributes", "group", "id");
+    my hash %e = ("MessageBody" => text_for($o->{"body"}, "the body"));
+    if ($e{"MessageBody"} eq "") { Amazon::SQS::fail("the body is empty, SQS does not take that"); }
+    if (defined($o->{"delay"})) { $e{"DelaySeconds"} = Amazon::SQS::whole($o->{"delay"}, "delay", 0, 900); }
+    if (defined($o->{"attributes"}) && scalar(keys(%{$o->{"attributes"}}))) { $e{"MessageAttributes"} = attributes_for($o->{"attributes"}); }
+    if (defined($o->{"group"})) { $e{"MessageGroupId"} = "" . $o->{"group"}; }
+    if (defined($o->{"id"})) { $e{"MessageDeduplicationId"} = "" . $o->{"id"}; }
+    return \%e;
+}
+
+private func verify_sent(scalar $e, scalar $r) void {
+    if (defined($r->{"MD5OfMessageBody"}) && lc($r->{"MD5OfMessageBody"}) ne Digest::MD5::md5_hex(core::pack("a*", $e->{"MessageBody"}))) { Amazon::SQS::fail("the checksum of the message is wrong, it arrived damaged"); }
+    if (defined($e->{"MessageAttributes"}) && defined($r->{"MD5OfMessageAttributes"}) && lc($r->{"MD5OfMessageAttributes"}) ne attributes_md5($e->{"MessageAttributes"})) { Amazon::SQS::fail("the checksum of the attributes is wrong, they arrived damaged"); }
+}
+
+func send(scalar $self, scalar $body, hash %o) str {
+    if (exists($o{"body"})) { Amazon::SQS::fail("send has no option 'body'"); }
+    my $e = entry({ body => $body, %o }, "send");
+    my $r = ask($self, "SendMessage", %{$e});
+    verify_sent($e, $r);
+    return $r->{"MessageId"};
+}
+
+private func weight(scalar $e) int {
+    my int $n = core::byte_length($e->{"MessageBody"});
+    foreach my str $k (keys(%{$e->{"MessageAttributes"} // {}})) {
+        my $v = $e->{"MessageAttributes"}->{$k};
+        $n += core::byte_length($k) + core::byte_length($v->{"DataType"}) + core::byte_length($v->{"StringValue"} // $v->{"BinaryValue"});
+    }
+    return $n;
+}
+
+func send_batch(scalar $self, array @messages) array {
+    my array @all = map { entry($_, "send_batch"); } @messages;
+    my array @result = map { { body => $_->{"MessageBody"} }; } @all;
+    my int $i = 0;
+    while ($i < scalar(@all)) {
+        # at most 10 and 256 kB together; a single larger one goes alone
+        my array @part = ();
+        my int $sum = 0;
+        while ($i < scalar(@all) && scalar(@part) < 10) {
+            my int $w = weight($all[$i]);
+            if (scalar(@part) && $sum + $w > 262144) { last; }
+            $sum += $w;
+            push(@part, { Id => "" . $i, %{$all[$i]} });
+            $i++;
+        }
+        my $r = undef;
+        try { $r = ask($self, "SendMessageBatch", Entries => \@part); }
+        catch ($e) { foreach my $p (@part) { $result[$p->{"Id"}]->{"error"} = "" . $e; } next; }
+        foreach my $p (@part) { $result[$p->{"Id"}]->{"error"} = "no answer for it"; }
+        foreach my $s (@{$r->{"Successful"} // []}) {
+            my $x = $result[int($s->{"Id"})];
+            $x->{"id"} = $s->{"MessageId"};
+            delete($x->{"error"});
+            try { verify_sent($all[int($s->{"Id"})], $s); } catch ($e) { $x->{"error"} = "" . $e; delete($x->{"id"}); }
+        }
+        foreach my $f (@{$r->{"Failed"} // []}) { $result[int($f->{"Id"})]->{"error"} = $f->{"Code"} . (defined($f->{"Message"}) ? ": " . $f->{"Message"} : ""); }
+    }
+    return @result;
+}
+
+func receive(scalar $self, hash %o) array {
+    Amazon::SQS::check_options("receive", \%o, "max", "wait", "visibility");
+    my hash %q = ("MaxNumberOfMessages" => Amazon::SQS::whole($o{"max"} // 1, "max", 1, 10), "MessageAttributeNames" => ["All"], "AttributeNames" => ["All"]);
+    if (defined($o{"wait"})) { $q{"WaitTimeSeconds"} = Amazon::SQS::whole($o{"wait"}, "wait", 0, 20); }
+    if (defined($o{"visibility"})) { $q{"VisibilityTimeout"} = Amazon::SQS::whole($o{"visibility"}, "visibility", 0, 43200); }
+    my $r = ask($self, "ReceiveMessage", %q);
+    return map { Amazon::SQS::Message->new($self, $_); } @{$r->{"Messages"} // []};
+}
+
+func delete_batch(scalar $self, array @messages) void {
+    my array @bad = ();
+    for (my int $i = 0; $i < scalar(@messages); $i += 10) {
+        my array @part = ();
+        for (my int $k = $i; $k < $i + 10 && $k < scalar(@messages); $k++) { push(@part, { Id => "" . $k, ReceiptHandle => $messages[$k]->receipt() }); }
+        my $r = ask($self, "DeleteMessageBatch", Entries => \@part);
+        foreach my $f (@{$r->{"Failed"} // []}) { push(@bad, $messages[int($f->{"Id"})]->id() . " (" . ($f->{"Code"} // "?") . ")"); }
+    }
+    if (scalar(@bad)) { Amazon::SQS::fail("not deleted: " . join(", ", @bad)); }
+}
+
+func stop(scalar $self) void { $self->{"stop"} = 1; }
+
+func work(scalar $self, scalar $code, hash %o) void {
+    Amazon::SQS::check_options("work", \%o, "max", "wait", "visibility", "idle", "on_error");
+    if (ref($code) ne "CODE") { Amazon::SQS::fail("work needs a function"); }
+    my hash %r = ("max" => $o{"max"} // 10, "wait" => $o{"wait"} // 20);
+    if (defined($o{"visibility"})) { $r{"visibility"} = $o{"visibility"}; }
+    my int $idle = defined($o{"idle"}) ? Amazon::SQS::whole($o{"idle"}, "idle", 0, 100000000) * 1000 : -1;
+    if ($idle >= 0 && $r{"wait"} * 1000 > $idle) { $r{"wait"} = int($idle / 1000); }
+    my int $last = core::mono_ms();
+    $self->{"stop"} = 0;
+    while (!$self->{"stop"}) {
+        my array @m = $self->receive(%r);
+        foreach my $m (@m) {
+            if ($self->{"stop"}) { last; }
+            my int $done = 0;
+            try { $code->($m); $done = 1; }
+            catch ($e) { if (!defined($o{"on_error"})) { throw $e; } $o{"on_error"}->($e, $m); }
+            if ($done && !$m->deleted()) { $m->delete(); }
+            $last = core::mono_ms();
+        }
+        if (!scalar(@m) && $idle >= 0 && core::mono_ms() - $last >= $idle) { return; }
+    }
+}
+
+func attributes(scalar $self, array @names) scalar { return ask($self, "GetQueueAttributes", AttributeNames => scalar(@names) ? \@names : ["All"])->{"Attributes"} // {}; }
+func set_attributes(scalar $self, hash %a) void { ask($self, "SetQueueAttributes", Attributes => Amazon::SQS::attribute_map(%a)); }
+func purge(scalar $self) void { ask($self, "PurgeQueue"); }
+func delete(scalar $self) void { ask($self, "DeleteQueue"); }

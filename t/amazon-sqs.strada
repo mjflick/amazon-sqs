@@ -1,0 +1,113 @@
+/*
+ This file is part of amazon-sqs, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+# Without SQS: checksums, wrong arguments, and a server in a child process that misbehaves
+use Amazon::SQS;
+use HTTP::Server;
+use JSON;
+use Test;
+
+func pieces() void {
+    # what botocore, the Python SDK, and ElasticMQ have for the same attributes
+    Test::is(Amazon::SQS::Queue::attributes_md5({ "a" => { DataType => "String", StringValue => "x" }, "n" => { DataType => "Number", StringValue => "5" }, "b" => { DataType => "Binary", BinaryValue => "AAE=" } }), "82e2422a0b56a9c46f069178219ff0bd");
+    my $s = Amazon::SQS->new(access_key => "AKIDEXAMPLE", secret_key => "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", region => "eu-west-1", session_token => "tok");
+    my $h = $s->headers_for("ListQueues", "{}", 1440938160);
+    Test::is($h->{"Authorization"}, "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/eu-west-1/sqs/aws4_request,SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target,Signature=0ee59e0e0bb21ae54ba85b9a34fb4385d9d7dbe70fb3f66249631d14cf06b858");
+    Test::is($h->{"x-amz-date"}, "20150830T123600Z");
+}
+
+func mistakes() void {
+    my $m = func (str $why, scalar $f) { Test::throws($f, $why); };
+    my hash %k = (access_key => "a", secret_key => "b", endpoint => "http://127.0.0.1:1", retries => 0);
+    $m->("access_key is needed", func () { Amazon::SQS->new(); });
+    $m->("no option 'acess_key'", func () { Amazon::SQS->new(acess_key => 1); });
+    $m->("is no region", func () { Amazon::SQS->new(%k, region => "a.b/c"); });
+    $m->("endpoint must", func () { Amazon::SQS->new(%k, endpoint => "localhost:9324"); });
+    $m->("endpoint must", func () { Amazon::SQS->new(%k, endpoint => "http://h/path"); });
+    $m->("printable", func () { Amazon::SQS->new(%k, access_key => "a\nb"); });
+    $m->("timeout must", func () { Amazon::SQS->new(%k, timeout => "x"); });
+    my $s = Amazon::SQS->new(%k);
+    my $q = $s->queue("http://127.0.0.1:1/1/q");
+    $m->("SendMessage: Could not connect", func () { $q->send("x"); });
+    $m->("no name for a queue", func () { $s->create_queue("a b"); });
+    $m->("no name for a queue", func () { $s->create_queue("x" x 81); });
+    $m->("cannot be a ARRAY", func () { $s->create_queue("a", X => [1]); });
+    $m->("the body is empty", func () { $q->send(""); });
+    $m->("must be a text", func () { $q->send(undef); });
+    $m->("must be a text", func () { $q->send([1]); });
+    $m->("does not take", func () { $q->send("a\0b"); });
+    $m->("not UTF-8", func () { $q->send("a" . core::byte(255)); });
+    $m->("no option 'delays'", func () { $q->send("x", delays => 5); });
+    $m->("delay must be .* 0 to 900", func () { $q->send("x", delay => 901); });
+    $m->("at most 10", func () { $q->send("x", attributes => { map { "a" . $_ => 1; } (1 .. 11) }); });
+    $m->("no name for an attribute", func () { $q->send("x", attributes => { "a b" => 1 }); });
+    $m->("attribute a is empty", func () { $q->send("x", attributes => { a => "" }); });
+    $m->("must be a text", func () { $q->send("x", attributes => { a => undef }); });
+    $m->("max must be", func () { $q->receive(max => 11); });
+    $m->("wait must be", func () { $q->receive(wait => 21); });
+    $m->("needs a function", func () { $q->work("x"); });
+    $m->("bytes, not characters", func () { Amazon::SQS::binary("\x{4E2D}"); });
+    my array @r = $q->send_batch("a", "b");
+    Test::is(scalar(grep { $_->{"error"} =~ /Could not connect/; } @r), 2, "a batch that did not go out");
+}
+
+func behaviour() void {
+    my $srv = HTTP::Server->new();
+    my int $port = $srv->port();
+    core::flush(STDOUT);
+    my int $me = core::getpid();
+    my int $pid = core::fork();
+    if ($pid == 0) {
+        my int $n = 0;
+        $srv->post("/", func ($req, $res) {
+            $n++;
+            my $d = JSON::decode($req->body());
+            my str $how = "" . ($d->{"QueueUrl"} // "");
+            my $say = func (int $code, str $t) { $res->status($code)->header("Content-Type", "application/x-amz-json-1.0")->body($t); };
+            my str $sent = "{\"MessageId\":\"m\",\"MD5OfMessageBody\":\"9dd4e461268c8034f5c8564e155c67a6\"}";
+            if ($how =~ /later$/) { if ($n % 3) { $say->($n % 3 == 1 ? 500 : 400, $n % 3 == 1 ? "<html>" : "{\"__type\":\"com.amazon.coral.availability#ThrottlingException\",\"message\":\"slow\"}"); } else { $say->(200, $sent); } }
+            elsif ($how =~ /md5$/) { $say->(200, "{\"MessageId\":\"m\",\"MD5OfMessageBody\":\"00\"}"); }
+            elsif ($how =~ /json$/) { $say->(200, "<html>"); }
+            elsif ($how =~ /part$/) { $say->(200, "{\"Successful\":[{\"Id\":\"1\",\"MessageId\":\"m1\"}],\"Failed\":[{\"Id\":\"0\",\"Code\":\"InternalError\",\"SenderFault\":false}]}"); }
+            elsif ($how =~ /recv$/) { $say->(200, "{\"Messages\":[{\"MessageId\":\"1\",\"Body\":\"x\",\"MD5OfBody\":\"00\"}]}"); }
+            else { $say->(400, "{\"__type\":\"com.amazonaws.sqs#Odd\",\"message\":\"line\\u0000\\nbreak\"}"); }
+        });
+        while (core::getppid() == $me) { $srv->handle_once(1); }
+        core::_exit(0);
+    }
+    $srv->close();
+    try {
+        my str $e = "http://127.0.0.1:" . $port;
+        my $s = Amazon::SQS->new(access_key => "a", secret_key => "b", endpoint => $e);
+        Test::is($s->queue($e . "/1/later")->send("x"), "m", "sent at the third try");
+        Test::throws(func () { $s->queue($e . "/1/md5")->send("x"); }, "checksum of the message is wrong");
+        Test::throws(func () { $s->queue($e . "/1/json")->send("x"); }, "the answer is not JSON");
+        my array @r = $s->queue($e . "/1/part")->send_batch("a", "b", "c");
+        Test::is(join("|", map { $_->{"id"} // $_->{"error"}; } @r), "InternalError|m1|no answer for it", "a batch that works in part");
+        Test::throws(func () { $s->queue($e . "/1/recv")->receive(); }, "checksum of a message is wrong");
+        Test::throws(func () { $s->queue($e . "/1/odd")->purge(); }, "^Amazon::SQS: PurgeQueue: Odd: line break");
+    } catch ($e) { Test::fail("stopped by: " . $e); }
+    core::kill($pid, 9);
+    core::waitpid($pid, 0);
+}
+
+func main() int {
+    pieces();
+    mistakes();
+    behaviour();
+    return Test::done_testing();
+}

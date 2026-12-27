@@ -1,0 +1,240 @@
+/*
+ This file is part of amazon-sqs, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Amazon::SQS - message queues of Amazon Web Services
+
+=head1 SYNOPSIS
+
+    use Amazon::SQS;
+    use IO::Socket::SSL;          # needed for https
+
+    my $sqs = Amazon::SQS->new(access_key => "AKID", secret_key => "secret", region => "eu-central-1");
+    my $q = $sqs->create_queue("jobs", VisibilityTimeout => 120);     # or $sqs->queue("jobs") if it exists
+
+    $q->send("resize 17", attributes => { "size" => 640, "kind" => "photo" });
+
+    foreach my $m ($q->receive(max => 10, wait => 20)) {
+        say($m->body() . " " . $m->attribute("size"));
+        $m->delete();             # or it comes again
+    }
+
+=head1 DESCRIPTION
+
+A client for SQS over L<HTTP::Tiny>, with AWS signature version 4. Queues are objects, L<Amazon::SQS::Queue>, and messages
+too, L<Amazon::SQS::Message>.
+
+What goes wrong is thrown as a text that begins with "Amazon::SQS: " and has the name of Amazon's error, for example C<QueueDoesNotExist>.
+An option that is not known is thrown.
+
+=head2 Amazon::SQS->new(%o)
+
+    access_key, secret_key   needed; they are not looked for in the environment or in files
+    session_token            for temporary credentials
+    region                   us-east-1
+    endpoint                 "http[s]://host[:port]" of another server; Amazon's for the region if not given
+    timeout                  seconds, 30; the waiting time of receive() comes on top
+    retries                  how often a request is sent again after a server error, a lost connection or
+                             "too many requests", with growing pauses: 3
+    http                     a hash reference of more attributes for HTTP::Tiny, such as https_proxy or SSL_options
+
+A message whose answer was lost is sent again, so a standard queue may have it twice (Amazon says so about its own side as well). In a FIFO
+queue that does not happen.
+
+=head2 Queues
+
+=over 4
+
+=item create_queue(NAME, %attributes)
+
+Makes a queue and gives it. If there is one with the same name and the same attributes, that one. Attributes have Amazon's names: C<VisibilityTimeout>,
+C<MessageRetentionPeriod>, C<DelaySeconds>, C<ReceiveMessageWaitTimeSeconds>, C<RedrivePolicy> and so on; a hash reference as a value becomes JSON. The name of a FIFO
+queue ends with C<.fifo> and needs C<FifoQueue =E<gt> "true">.
+
+    $sqs->create_queue("jobs", RedrivePolicy => { deadLetterTargetArn => $arn, maxReceiveCount => 5 });
+
+=item queue(NAME_OR_URL)
+
+An existing queue. Asks the server for the URL of a name; a URL is taken as it is.
+
+=item queues(PREFIX)
+
+All queues, or those whose names begin with PREFIX, as a list.
+
+=item call(ACTION, HASHREF)
+
+Any other action of the SQS API, C<call("TagQueue", { QueueUrl =E<gt> .., Tags =E<gt> {..} })>; the answer as a hash reference.
+
+=back
+
+=head2 Amazon::SQS::binary(BYTES)
+
+For message attributes: bytes instead of a text.
+
+=head1 LIMITS
+
+One request after the other. No credentials from instance roles or profiles. Large messages are not moved to S3.
+
+=head1 SEE ALSO
+
+L<Amazon::SQS::Queue>, L<Amazon::SQS::Message>, L<S3>
+
+=cut
+
+package Amazon::SQS;
+
+version "1.0.0";
+
+use HTTP::Tiny;
+use JSON;
+use S3;
+use Digest::SHA;
+use Amazon::SQS::Queue;
+use Amazon::SQS::Message;
+
+func fail(str $why) void { throw "Amazon::SQS: " . $why; }
+
+func check_options(str $what, scalar $o, array @known) void {
+    my hash %ok = map { $_ => 1; } @known;
+    foreach my str $k (keys(%{$o})) { if (!exists($ok{$k})) { fail($what . " has no option '" . $k . "'"); } }
+}
+
+func whole(scalar $v, str $what, int $min, int $max) int {
+    my str $t = defined($v) ? "" . $v : "undef";
+    if ($t !~ /^\d{1,9}$/ || int($t) < $min || int($t) > $max) { fail($what . " must be a whole number from " . $min . " to " . $max . ", not '" . $t . "'"); }
+    return int($t);
+}
+
+func binary(scalar $bytes) scalar {
+    my str $b = "" . ($bytes // "");
+    if (length($b) != core::byte_length($b)) { fail("binary needs bytes, not characters"); }
+    my hash %h = ("b" => $b);
+    return bless(\%h, "Amazon::SQS::Binary");
+}
+
+func new(str $class, hash %o) scalar {
+    check_options("new", \%o, "access_key", "secret_key", "session_token", "region", "endpoint", "timeout", "retries", "http");
+    foreach my str $k ("access_key", "secret_key") { if (!defined($o{$k}) || "" . $o{$k} eq "") { fail($k . " is needed"); } }
+    foreach my str $k ("access_key", "session_token") { if (defined($o{$k}) && "" . $o{$k} !~ /^[!-~]+$/) { fail($k . " must be printable ASCII without spaces"); } }
+    my str $region = "" . ($o{"region"} // "us-east-1");
+    if ($region !~ /^[a-z0-9-]+$/) { fail("'" . $region . "' is no region"); }
+    my str $end = "" . ($o{"endpoint"} // "https://sqs." . $region . ".amazonaws.com" . ($region =~ /^cn-/ ? ".cn" : ""));
+    $end =~ s/\/$//;
+    if ($end !~ m{^https?://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::[0-9]{1,5})?$}) { fail("the endpoint must look like https://HOST or https://HOST:PORT"); }
+    my hash %h = ("agent" => "strada-sqs");
+    if (defined($o{"http"})) {
+        if (ref($o{"http"}) ne "HASH") { fail("http must be a reference to a hash"); }
+        %h = (%h, %{$o{"http"}});
+    }
+    $h{"max_redirect"} = 0;
+    my int $timeout = whole($o{"timeout"} // 30, "timeout", 1, 86400);
+    $h{"timeout"} = $timeout;
+    my hash %s = ("id" => "" . $o{"access_key"}, "secret" => "" . $o{"secret_key"}, "token" => "" . ($o{"session_token"} // ""), "region" => $region, "end" => $end,
+        "timeout" => $timeout, "retries" => whole($o{"retries"} // 3, "retries", 0, 20), "http" => HTTP::Tiny->new(%h));
+    return bless(\%s, $class);
+}
+
+# a text for an error message: short and without control characters
+private func tidy(scalar $v) str {
+    my str $t = "" . ($v // "");
+    $t =~ s/[\x00-\x1F\x7F]+/ /g;
+    return length($t) > 300 ? substr($t, 0, 300) . "..." : $t;
+}
+
+func now_text(int $t) str {
+    my $g = core::gmtime($t);
+    return sprintf("%04d%02d%02dT%02d%02d%02dZ", $g->{"year"} + 1900, $g->{"mon"} + 1, $g->{"mday"}, $g->{"hour"}, $g->{"min"}, $g->{"sec"});
+}
+
+func headers_for(scalar $self, str $action, str $body, int $now) scalar {
+    my str $host = $self->{"end"};
+    $host =~ s{^https?://}{};
+    if ($self->{"end"} =~ /^https/) { $host =~ s/:443$//; } else { $host =~ s/:80$//; }
+    my hash %h = ("content-type" => "application/x-amz-json-1.0", "x-amz-target" => "AmazonSQS." . $action, "x-amz-date" => now_text($now));
+    if ($self->{"token"} ne "") { $h{"x-amz-security-token"} = $self->{"token"}; }
+    my $s = S3::signature({ method => "POST", path => "/", query => {}, headers => { %h, "host" => $host }, payload_hash => Digest::SHA::sha256_hex($body),
+        access_key => $self->{"id"}, secret_key => $self->{"secret"}, region => $self->{"region"}, service => "sqs", time => $now });
+    $h{"Authorization"} = $s->{"authorization"};
+    return \%h;
+}
+
+func call(scalar $self, str $action, scalar $what = undef) scalar {
+    if ($action !~ /^[A-Za-z]+$/) { fail("'" . $action . "' is no action"); }
+    if (defined($what) && ref($what) ne "HASH") { fail($action . " needs a reference to a hash"); }
+    my str $body = core::pack("a*", JSON::encode($what // {}));
+    my int $wait = $action eq "ReceiveMessage" ? int($what->{"WaitTimeSeconds"} // 20) : 0;
+    my int $round = 0;
+    while (1) {
+        $self->{"http"}->timeout($self->{"timeout"} + $wait);
+        my $r = $self->{"http"}->request("POST", $self->{"end"} . "/", { headers => headers_for($self, $action, $body, core::time()), content => $body });
+        my int $code = int($r->{"status"});
+        my str $text = "" . ($r->{"content"} // "");
+        my $d = undef;
+        if ($code != 599 && $text ne "") { try { $d = JSON::decode_strict($text); } catch ($e) { } }
+        if ($r->{"success"}) {
+            if ($text eq "") { return {}; }
+            if (ref($d) ne "HASH") { fail($action . ": the answer is not JSON"); }
+            return $d;
+        }
+        my str $name = ref($d) eq "HASH" ? "" . ($d->{"__type"} // $d->{"code"} // "") : "";
+        $name =~ s/^.*#//;
+        my str $say = "" . ($code == 599 ? tidy($text) : ($name ne "" ? $name . ": " . tidy($d->{"message"} // $d->{"Message"} // "") : $code . " " . tidy($r->{"reason"} // "")));
+        my int $again = $code >= 500 && $code != 501 && $code != 599 || $code == 429 || $name =~ /Throttl/ || ($code == 599 && $text =~ /^(?:Socket closed|Unexpected end|Timed out|Could not|SSL read)/) ? 1 : 0;
+        if (!$again || $round >= $self->{"retries"}) { fail($action . ": " . $say); }
+        my array @x = core::unpack("n", core::random_bytes(2));
+        core::usleep(int((100000 << ($round > 7 ? 7 : $round)) * (0.5 + $x[0] / 65536)));
+        $round++;
+    }
+    return undef;
+}
+
+func attribute_map(hash %a) scalar {
+    my hash %r = ();
+    foreach my str $k (keys(%a)) {
+        my $v = $a{$k};
+        if (!defined($v)) { fail("the attribute " . $k . " is undef"); }
+        if (ref($v) ne "" && ref($v) ne "HASH") { fail("the attribute " . $k . " cannot be a " . ref($v)); }
+        $r{$k} = ref($v) eq "HASH" ? JSON::encode($v) : "" . $v;
+    }
+    return \%r;
+}
+
+func create_queue(scalar $self, str $name, hash %attributes) scalar {
+    if ($name !~ /^[A-Za-z0-9_-]{1,80}$/ && !($name =~ /^[A-Za-z0-9_-]+\.fifo$/ && length($name) <= 80)) { fail("'" . tidy($name) . "' is no name for a queue (letters, digits, _ and -, at most 80)"); }
+    my hash %q = ("QueueName" => $name);
+    if (scalar(keys(%attributes))) { $q{"Attributes"} = attribute_map(%attributes); }
+    return Amazon::SQS::Queue->new($self, $self->call("CreateQueue", \%q)->{"QueueUrl"});
+}
+
+func queue(scalar $self, str $name) scalar {
+    if ($name =~ m{^https?://}) { return Amazon::SQS::Queue->new($self, $name); }
+    return Amazon::SQS::Queue->new($self, $self->call("GetQueueUrl", { QueueName => $name })->{"QueueUrl"});
+}
+
+func queues(scalar $self, str $prefix = "") array {
+    my array @r = ();
+    my hash %q = ("MaxResults" => 1000);
+    if ($prefix ne "") { $q{"QueueNamePrefix"} = $prefix; }
+    while (1) {
+        my $a = $self->call("ListQueues", \%q);
+        foreach my str $u (@{$a->{"QueueUrls"} // []}) { push(@r, Amazon::SQS::Queue->new($self, $u)); }
+        if (!defined($a->{"NextToken"}) || $a->{"NextToken"} eq "") { return @r; }
+        $q{"NextToken"} = $a->{"NextToken"};
+    }
+    return @r;
+}
